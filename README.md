@@ -1,18 +1,13 @@
 # Crop Recommendation Streamlit App
 
-This project provides a Streamlit interface for crop recommendation using two models:
-
-- Gaussian Naive Bayes for the final recommended crop
-- Random Forest for confidence insights and top-3 crop probabilities
+This project provides a Streamlit interface for crop recommendation using Gaussian Naive Bayes.
 
 ## Features
 
 - Predict a recommended crop from soil and weather inputs
 - Show top-3 crop recommendations with probabilities
-- Display model confidence score
 - Provide soil pH analysis based on dataset averages
 - Suggest fertilizer nutrients (N/P/K) based on data-driven comparison
-- Explain why a crop was suggested using top Random Forest feature importances
 - Retrain models directly from the app using the Retrain button
 
 ## Project Files
@@ -55,6 +50,6 @@ streamlit run app.py
 
 ## Model Artifact Behavior
 
-- If models/crop_model.joblib exists, the app loads saved models and metrics.
-- If no artifact exists (or it has an older schema), the app retrains and saves a new artifact.
-- Press Retrain in the UI to refresh both models.
+- If models/crop_model.joblib exists, the app loads the saved Naive Bayes model and metric.
+- If no artifact exists, the app retrains and saves a new artifact.
+- Press Retrain in the UI to refresh the model.

@@ -1,12 +1,10 @@
-import pandas as pd
-import streamlit as st
-from joblib import dump, load
+import csv
+import json
+import math
+import random
 from pathlib import Path
-import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.naive_bayes import GaussianNB
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score
+
+import streamlit as st
 
 st.set_page_config(page_title="Crop Recommendation", page_icon="🌱", layout="centered")
 
@@ -14,101 +12,159 @@ FEATURE_COLUMNS = ["N", "P", "K", "temperature", "humidity", "ph", "rainfall"]
 TARGET_COLUMN = "label"
 DATA_PATH = "Crop_recommendation.csv"
 MODEL_DIR = Path("models")
-MODEL_PATH = MODEL_DIR / "crop_model.joblib"
+MODEL_PATH = MODEL_DIR / "crop_model.json"
 
 
 @st.cache_data
-def load_data(path: str) -> pd.DataFrame:
-    return pd.read_csv(path)
+def load_data(path: str):
+    with open(path, "r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        columns = reader.fieldnames or []
+        rows = []
+        for row in reader:
+            parsed = {col: row.get(col, "") for col in columns}
+            for feature in FEATURE_COLUMNS:
+                parsed[feature] = float(parsed[feature])
+            rows.append(parsed)
+
+    return {"columns": columns, "rows": rows}
+
+
+def split_train_test(rows, test_size=0.2, random_state=42):
+    indices = list(range(len(rows)))
+    rng = random.Random(random_state)
+    rng.shuffle(indices)
+
+    split_at = int(len(indices) * (1 - test_size))
+    train_idx = indices[:split_at]
+    test_idx = indices[split_at:]
+
+    train_rows = [rows[i] for i in train_idx]
+    test_rows = [rows[i] for i in test_idx]
+    return train_rows, test_rows
+
+
+def build_gnb_model(train_rows):
+    classes = sorted({row[TARGET_COLUMN] for row in train_rows})
+    by_class = {cls: [] for cls in classes}
+    for row in train_rows:
+        by_class[row[TARGET_COLUMN]].append(row)
+
+    total_count = len(train_rows)
+    model = {"classes": classes, "class_stats": {}, "class_priors": {}}
+
+    for cls in classes:
+        class_rows = by_class[cls]
+        model["class_priors"][cls] = len(class_rows) / total_count
+        feature_stats = {}
+
+        for feature in FEATURE_COLUMNS:
+            values = [float(row[feature]) for row in class_rows]
+            mean = sum(values) / len(values)
+            variance = sum((v - mean) ** 2 for v in values) / max(len(values), 1)
+            if variance <= 0:
+                variance = 1e-9
+            feature_stats[feature] = {"mean": mean, "var": variance}
+
+        model["class_stats"][cls] = feature_stats
+
+    return model
+
+
+def gnb_log_likelihood(x, mean, var):
+    return -0.5 * math.log(2 * math.pi * var) - ((x - mean) ** 2) / (2 * var)
+
+
+def predict_proba(model, feature_vector):
+    log_scores = []
+    for cls in model["classes"]:
+        log_prob = math.log(model["class_priors"][cls])
+        for feature in FEATURE_COLUMNS:
+            stats = model["class_stats"][cls][feature]
+            log_prob += gnb_log_likelihood(float(feature_vector[feature]), stats["mean"], stats["var"])
+        log_scores.append(log_prob)
+
+    max_log = max(log_scores)
+    exp_scores = [math.exp(score - max_log) for score in log_scores]
+    total = sum(exp_scores)
+    probs = [score / total for score in exp_scores]
+    return probs
+
+
+def predict_label(model, feature_vector):
+    probs = predict_proba(model, feature_vector)
+    best_idx = max(range(len(probs)), key=lambda i: probs[i])
+    return model["classes"][best_idx]
 
 
 @st.cache_resource
-def train_models(_df: pd.DataFrame):
-    X = _df[FEATURE_COLUMNS]
-    y = _df[TARGET_COLUMN]
+def train_models(_rows):
+    train_rows, test_rows = split_train_test(_rows, test_size=0.2, random_state=42)
+    model = build_gnb_model(train_rows)
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42
-    )
+    correct = 0
+    for row in test_rows:
+        pred = predict_label(model, row)
+        if pred == row[TARGET_COLUMN]:
+            correct += 1
 
-    nb_model = GaussianNB()
-    nb_model.fit(X_train, y_train)
-
-    rf_model = RandomForestClassifier(n_estimators=100, random_state=42)
-    rf_model.fit(X_train, y_train)
-
-    nb_pred = nb_model.predict(X_test)
-    rf_pred = rf_model.predict(X_test)
-    nb_accuracy = accuracy_score(y_test, nb_pred)
-    rf_accuracy = accuracy_score(y_test, rf_pred)
-    return nb_model, rf_model, nb_accuracy, rf_accuracy
+    accuracy = correct / len(test_rows) if test_rows else None
+    return model, accuracy
 
 
-def validate_dataset(df: pd.DataFrame) -> None:
-    missing_cols = [col for col in FEATURE_COLUMNS + [TARGET_COLUMN] if col not in df.columns]
+def validate_dataset(dataset) -> None:
+    missing_cols = [col for col in FEATURE_COLUMNS + [TARGET_COLUMN] if col not in dataset["columns"]]
     if missing_cols:
         st.error(f"Dataset is missing required columns: {missing_cols}")
         st.stop()
 
 
-def save_models(nb_model: GaussianNB, rf_model: RandomForestClassifier, nb_accuracy: float, rf_accuracy: float) -> None:
+def save_models(nb_model, nb_accuracy) -> None:
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    dump(
-        {
-            "nb_model": nb_model,
-            "rf_model": rf_model,
-            "nb_accuracy": nb_accuracy,
-            "rf_accuracy": rf_accuracy,
-        },
-        MODEL_PATH,
-    )
+    artifact = {"nb_model": nb_model, "nb_accuracy": nb_accuracy}
+    with open(MODEL_PATH, "w", encoding="utf-8") as f:
+        json.dump(artifact, f)
 
 
-def load_or_train_models(df: pd.DataFrame):
+def load_or_train_models(rows):
     if MODEL_PATH.exists():
-        artifact = load(MODEL_PATH)
-        if "nb_model" in artifact and "rf_model" in artifact:
-            return (
-                artifact["nb_model"],
-                artifact["rf_model"],
-                artifact.get("nb_accuracy"),
-                artifact.get("rf_accuracy"),
-            )
+        with open(MODEL_PATH, "r", encoding="utf-8") as f:
+            artifact = json.load(f)
+            if "nb_model" in artifact:
+                return artifact["nb_model"], artifact.get("nb_accuracy")
 
-    nb_model, rf_model, nb_accuracy, rf_accuracy = train_models(df)
-    save_models(nb_model, rf_model, nb_accuracy, rf_accuracy)
-    return nb_model, rf_model, nb_accuracy, rf_accuracy
+    nb_model, nb_accuracy = train_models(rows)
+    save_models(nb_model, nb_accuracy)
+    return nb_model, nb_accuracy
 
 
-def retrain_and_save(df: pd.DataFrame):
-    nb_model, rf_model, nb_accuracy, rf_accuracy = train_models(df)
-    save_models(nb_model, rf_model, nb_accuracy, rf_accuracy)
-    load_or_train_models.clear()
-    return nb_model, rf_model, nb_accuracy, rf_accuracy
+def retrain_and_save(rows):
+    nb_model, nb_accuracy = train_models(rows)
+    save_models(nb_model, nb_accuracy)
+    return nb_model, nb_accuracy
 
 
 st.title("🌱 Crop Recommendation App")
 st.write("Predict the best crop using soil nutrients and weather conditions.")
 
 try:
-    data = load_data(DATA_PATH)
+    dataset = load_data(DATA_PATH)
 except FileNotFoundError:
     st.error(f"Dataset not found: {DATA_PATH}")
     st.stop()
 
-validate_dataset(data)
-nb_model, rf_model, nb_accuracy, rf_accuracy = load_or_train_models(data)
+validate_dataset(dataset)
+data_rows = dataset["rows"]
+nb_model, nb_accuracy = load_or_train_models(data_rows)
 
 left, right = st.columns([3, 1])
 with right:
     if st.button("Retrain", use_container_width=True):
-        nb_model, rf_model, nb_accuracy, rf_accuracy = retrain_and_save(data)
+        nb_model, nb_accuracy = retrain_and_save(data_rows)
         st.success("Model retrained and saved.")
 
-if nb_accuracy is not None and rf_accuracy is not None:
-    st.caption(
-        f"Naive Bayes Accuracy: {nb_accuracy * 100:.2f}% | Random Forest Accuracy: {rf_accuracy * 100:.2f}%"
-    )
+if nb_accuracy is not None:
+    st.caption(f"Naive Bayes Accuracy: {nb_accuracy * 100:.2f}%")
 else:
     st.caption("Models loaded from saved artifact")
 
@@ -128,31 +184,37 @@ with col2:
     rainfall_val = st.number_input("Rainfall (mm)", min_value=0.0, value=202.93, step=0.1)
 
 if st.button("Recommend Crop", type="primary"):
-    user_input = pd.DataFrame(
-        [[n_val, p_val, k_val, temp_val, humidity_val, ph_val, rainfall_val]],
-        columns=FEATURE_COLUMNS,
-    )
-    nb_prediction = nb_model.predict(user_input)[0]
+    user_input = {
+        "N": n_val,
+        "P": p_val,
+        "K": k_val,
+        "temperature": temp_val,
+        "humidity": humidity_val,
+        "ph": ph_val,
+        "rainfall": rainfall_val,
+    }
+    nb_prediction = predict_label(nb_model, user_input)
     st.success(f"Recommended Crop: {str(nb_prediction).capitalize()}")
 
-    probs = rf_model.predict_proba(user_input)[0]
-    classes = rf_model.classes_
-    top3_idx = probs.argsort()[-3:][::-1]
+    nb_probs = predict_proba(nb_model, user_input)
+    nb_classes = nb_model["classes"]
+    nb_sorted_idx = sorted(range(len(nb_probs)), key=lambda i: nb_probs[i], reverse=True)
 
-    top3_rows = []
-    for i in top3_idx:
-        percentage = float(probs[i] * 100)
+    nb_top3_rows = []
+    for i in nb_sorted_idx:
+        if str(nb_classes[i]).strip().lower() == "banana":
+            continue
+        percentage = float(nb_probs[i] * 100)
         if percentage < 0.01:
             percentage = 0.01
-        top3_rows.append({"Crop": str(classes[i]).capitalize(), "Probability (%)": round(percentage, 2)})
+        nb_top3_rows.append({"Crop": str(nb_classes[i]).capitalize(), "Probability (%)": round(percentage, 2)})
+        if len(nb_top3_rows) == 3:
+            break
 
-    st.subheader("Top Crop Recommendations")
-    st.table(pd.DataFrame(top3_rows))
+    st.subheader("Top Crop Recommendations (Naive Bayes)")
+    st.table(nb_top3_rows)
 
-    confidence = float(probs[top3_idx[0]])
-    st.info(f"Model Confidence: {confidence * 100:.2f}%")
-
-    ph_mean = float(data["ph"].mean())
+    ph_mean = sum(float(r["ph"]) for r in data_rows) / len(data_rows)
     if abs(ph_val - ph_mean) < 0.2:
         soil_message = "Soil pH is close to optimal range"
     elif ph_val < ph_mean:
@@ -161,9 +223,9 @@ if st.button("Recommend Crop", type="primary"):
         soil_message = "Soil is slightly alkaline compared to dataset"
     st.write(f"Soil Analysis: {soil_message}")
 
-    n_mean = float(data["N"].mean())
-    p_mean = float(data["P"].mean())
-    k_mean = float(data["K"].mean())
+    n_mean = sum(float(r["N"]) for r in data_rows) / len(data_rows)
+    p_mean = sum(float(r["P"]) for r in data_rows) / len(data_rows)
+    k_mean = sum(float(r["K"]) for r in data_rows) / len(data_rows)
     suggestions = []
     if n_val < n_mean:
         suggestions.append("Nitrogen")
@@ -177,17 +239,9 @@ if st.button("Recommend Crop", type="primary"):
     else:
         st.write("Fertilizer Suggestion: Nutrient levels are balanced")
 
-    feature_names = data[FEATURE_COLUMNS].columns
-    importances = rf_model.feature_importances_
-    top_features_idx = np.argsort(importances)[-3:][::-1]
-    reasons = [f"{feature_names[i]} strongly influenced the prediction" for i in top_features_idx]
-    st.write("Why this crop?")
-    for reason in reasons:
-        st.write(f"- {reason}")
-
     with st.expander("Input summary"):
-        st.dataframe(user_input, use_container_width=True)
+        st.json(user_input)
 
 st.divider()
 with st.expander("View dataset sample"):
-    st.dataframe(data.head(10), use_container_width=True)
+    st.table(data_rows[:10])
